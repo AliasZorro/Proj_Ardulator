@@ -11,6 +11,27 @@
   #define NUM_BUF 64
 #endif
 
+#define CALC_PI     3.14159265358979323846
+#define TRIG_LIMIT  1e-6      /* |cos| or |sin| below this => tg / ctg undefined */
+
+/* Functions are kept on the operator stack under a one-letter code */
+#define F_SIN 'S'
+#define F_COS 'C'
+#define F_TG  'T'
+#define F_CTG 'G'
+
+typedef struct {
+    const char *name;
+    char        code;
+} FunctionName;
+
+static const FunctionName functionNames[] = {
+    {"sin", F_SIN}, {"cos", F_COS},
+    {"tg",  F_TG},  {"tan", F_TG},
+    {"ctg", F_CTG}, {"cot", F_CTG}
+};
+#define FUNCTION_COUNT (sizeof functionNames / sizeof functionNames[0])
+
 /* ---------- Internal state (hidden from users of the library) ---------- */
 static double     numStack[CALC_STACK_MAX];
 static int        numTop = -1;
@@ -19,11 +40,16 @@ static char       opStack[CALC_STACK_MAX];
 static int        opTop = -1;
 
 static CalcStatus status = CALC_OK;
+static AngleMode  angleMode = CALC_RADIANS;
 
 /* Remembers the first error that happened */
 static void fail(CalcStatus s) {
     if (status == CALC_OK) status = s;
 }
+
+/* ---------- Angle mode ---------- */
+void calc_set_angle_mode(AngleMode mode) { angleMode = mode; }
+AngleMode calc_get_angle_mode(void)      { return angleMode; }
 
 /* ---------- Stacks ---------- */
 static void pushNum(double x) {
@@ -51,11 +77,15 @@ int precedence(char op) {
     if (op == '+' || op == '-') return 1;
     if (op == '*' || op == '/') return 2;
     if (op == '^')              return 3;
-    return 0;
+    return 0;                   /* '(' and function codes */
 }
 
 int isOperator(char c) {
     return c == '+' || c == '-' || c == '*' || c == '/' || c == '^';
+}
+
+static bool isFunctionCode(char c) {
+    return c == F_SIN || c == F_COS || c == F_TG || c == F_CTG;
 }
 
 /* ---------- Operation application ---------- */
@@ -85,6 +115,41 @@ static void applyWhileHigher(int prec) {
     }
 }
 
+/* Applies a function to its argument, honouring the angle mode */
+static double applyFunction(char f, double x) {
+    if (angleMode == CALC_DEGREES) x = x * (CALC_PI / 180.0);
+
+    switch (f) {
+        case F_SIN: return sin(x);
+        case F_COS: return cos(x);
+        case F_TG: {
+            double c = cos(x);
+            if (fabs(c) < TRIG_LIMIT) { fail(CALC_ERR_MATH); return 0; }   /* e.g. tg(90 deg) */
+            return sin(x) / c;
+        }
+        case F_CTG: {
+            double s = sin(x);
+            if (fabs(s) < TRIG_LIMIT) { fail(CALC_ERR_MATH); return 0; }   /* e.g. ctg(0) */
+            return cos(x) / s;
+        }
+    }
+    fail(CALC_ERR_SYNTAX);
+    return 0;
+}
+
+/* True if the previous token ends a value, so a new value implies a '*' */
+static bool endsValue(char prev) {
+    return isdigit((unsigned char)prev) || prev == '.' || prev == ')' || prev == 'i';
+}
+
+/* Inserts an implicit multiplication: 2(3), (1)(2), 2pi, 3sin(1) */
+static void implicitMultiply(char prev) {
+    if (endsValue(prev)) {
+        applyWhileHigher(precedence('*'));
+        pushOp('*');
+    }
+}
+
 /* ---------- Evaluation ---------- */
 CalcStatus evaluate(const char *expr, double *result) {
     numTop = -1;
@@ -92,7 +157,7 @@ CalcStatus evaluate(const char *expr, double *result) {
     status = CALC_OK;
 
     int  i    = 0;
-    char prev = 0;   /* previous non-space character */
+    char prev = 0;   /* last character of the previous token ('i' means pi) */
 
     while (expr[i] && status == CALC_OK) {
         char c = expr[i];
@@ -101,14 +166,44 @@ CalcStatus evaluate(const char *expr, double *result) {
 
         /* --- opening parenthesis --- */
         if (c == '(') {
-            /* implicit multiplication: 2(3) or (1)(2) or 2.(3) */
-            if (isdigit((unsigned char)prev) || prev == ')' || prev == '.') {
-                applyWhileHigher(precedence('*'));
-                pushOp('*');
-            }
+            implicitMultiply(prev);
             pushOp('(');
             prev = c;
             i++;
+            continue;
+        }
+
+        /* --- the constant pi and the functions --- */
+        if (isalpha((unsigned char)c)) {
+            if (strncmp(expr + i, "pi", 2) == 0) {
+                implicitMultiply(prev);
+                pushNum(CALC_PI);
+                prev = 'i';
+                i += 2;
+                continue;
+            }
+
+            char   code = 0;
+            size_t nameLen = 0;
+            for (size_t f = 0; f < FUNCTION_COUNT; f++) {
+                size_t n = strlen(functionNames[f].name);
+                if (strncmp(expr + i, functionNames[f].name, n) == 0) {
+                    code = functionNames[f].code;
+                    nameLen = n;
+                    break;
+                }
+            }
+            if (!code) { fail(CALC_ERR_INVALID_CHAR); break; }
+
+            i += (int)nameLen;
+            while (isspace((unsigned char)expr[i])) i++;
+            if (expr[i] != '(') { fail(CALC_ERR_SYNTAX); break; }   /* "sin 5" */
+            i++;
+
+            implicitMultiply(prev);
+            pushOp(code);          /* the function waits under its '(' */
+            pushOp('(');
+            prev = '(';
             continue;
         }
 
@@ -120,8 +215,8 @@ CalcStatus evaluate(const char *expr, double *result) {
             int k = i + 1;
             while (isspace((unsigned char)expr[k])) k++;
 
-            if (expr[k] == '(') {
-                /* -(...)  is treated as  -1 * (...)  */
+            if (expr[k] == '(' || isalpha((unsigned char)expr[k])) {
+                /* -(...), -pi, -sin(...)  are treated as  -1 * (...)  */
                 pushNum(-1);
                 pushOp('*');
                 prev = '*';
@@ -141,6 +236,10 @@ CalcStatus evaluate(const char *expr, double *result) {
         if (isNumber) {
             char buf[NUM_BUF];
             int  j = 0;
+
+            if (!negative && (prev == ')' || prev == 'i')) {
+                implicitMultiply(prev);                      /* (2)3 or pi2 */
+            }
 
             if (negative) buf[j++] = '-';
             while ((isdigit((unsigned char)expr[i]) || expr[i] == '.') && j < NUM_BUF - 1) {
@@ -173,6 +272,14 @@ CalcStatus evaluate(const char *expr, double *result) {
             if (status != CALC_OK) break;
             if (opTop < 0) { fail(CALC_ERR_PAREN); break; }   /* no matching '(' */
             popOp();
+
+            /* was this parenthesis the argument of a function? */
+            if (opTop >= 0 && isFunctionCode(opStack[opTop])) {
+                char   f = popOp();
+                double x = popNum();
+                if (status == CALC_OK) pushNum(applyFunction(f, x));
+            }
+
             prev = c;
             i++;
             continue;
